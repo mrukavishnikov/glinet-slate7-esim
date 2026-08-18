@@ -1,0 +1,310 @@
+#!/bin/sh
+# Serves the GL.iNet eSIM web UI over /sdk/v1, replacing the eSIM daemon that is
+# missing from Slate 7 firmware. Reads via AT and lpac, writes via ES10c APDU.
+
+ISDR_AID="A0000005591010FFFFFFFF8900000100"
+
+find_bus() {
+    for d in /sys/bus/usb/devices/*/; do
+        [ "$(cat "$d/idVendor" 2>/dev/null)" = "2c7c" ] && basename "$d" && return
+    done
+}
+
+at() { gl_modem -B "$BUS" -U 1 AT "$1" 2>/dev/null; }
+
+json_field() { echo "$1" | sed -n "s/.*\"$2\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p"; }
+
+parse_profile() {
+    echo "$1" | sed -n 's/.*"profile_detail",\([^,]*\),\([0-9]\),"\([^"]*\)","\([^"]*\)","\([^"]*\)",\([0-9]\).*/\1|\2|\3|\4|\5|\6/p' | head -1
+}
+
+# extCardResource from ES10b GetEUICCInfo2: tag 82 holds free non-volatile memory
+parse_nvm() {
+    echo "$1" | sed -n 's/.*8204\([0-9A-Fa-f]\{8\}\)8304.*/\1/p' | head -1
+}
+
+profile_json() {
+    iccid=$(echo "$1" | cut -d'|' -f1); state=$(echo "$1" | cut -d'|' -f2)
+    nick=$(echo "$1" | cut -d'|' -f3); spn=$(echo "$1" | cut -d'|' -f4)
+    name=$(echo "$1" | cut -d'|' -f5); cls=$(echo "$1" | cut -d'|' -f6)
+    [ "$state" = "1" ] && en=true || en=false
+    printf '{"iccid":"%s","class":%s,"nk_name":"%s","nick_name":"%s","name":"%s","spn":"%s","supplier":"%s","provider":"%s","state":%s,"enable":%s,"active":%s}' \
+        "$iccid" "$cls" "$nick" "$nick" "$name" "$spn" "$spn" "$spn" "$state" "$en" "$en"
+}
+
+lpac() { timeout 120 env LPAC_APDU=at AT_DEVICE="$(find_at_port)" /usr/lib/lpac "$@" 2>/dev/null; }
+
+# AT+QESIM serves the nickname from the modem firmware cache and keeps showing the
+# old one after a rename, so the profile list is read through lpac instead.
+collect_profiles() {
+    json=$(lpac profile list)
+    n=0
+    first=1
+    printf '['
+    while :; do
+        ic=$(printf '%s' "$json" | jsonfilter -e "@.payload.data[$n].iccid" 2>/dev/null)
+        [ -z "$ic" ] && break
+        st=$(printf '%s' "$json" | jsonfilter -e "@.payload.data[$n].profileState" 2>/dev/null)
+        nk=$(printf '%s' "$json" | jsonfilter -e "@.payload.data[$n].profileNickname" 2>/dev/null)
+        nm=$(printf '%s' "$json" | jsonfilter -e "@.payload.data[$n].profileName" 2>/dev/null)
+        sp=$(printf '%s' "$json" | jsonfilter -e "@.payload.data[$n].serviceProviderName" 2>/dev/null)
+        cl=$(printf '%s' "$json" | jsonfilter -e "@.payload.data[$n].profileClass" 2>/dev/null)
+        case "$st" in enabled) state=1; en=true ;; *) state=0; en=false ;; esac
+        case "$cl" in test) c=0 ;; provisioning) c=1 ;; *) c=2 ;; esac
+        [ $first -eq 1 ] || printf ','
+        first=0
+        printf '{"iccid":"%s","class":%s,"nk_name":"%s","nick_name":"%s","name":"%s","spn":"%s","supplier":"%s","provider":"%s","state":%s,"enable":%s,"active":%s}' \
+            "$ic" "$c" "$nk" "$nk" "$nm" "$sp" "$sp" "$sp" "$state" "$en" "$en"
+        n=$((n + 1))
+    done
+    printf ']'
+}
+
+collect_profiles_at() {
+    miss=0; n=1; first=1
+    printf '['
+    while [ $n -le 8 ] && [ $miss -lt 2 ]; do
+        p=$(parse_profile "$(at "AT+QESIM=\"profile_detail\",$n")")
+        if [ -n "$p" ]; then
+            miss=0; [ $first -eq 1 ] || printf ','; first=0
+            profile_json "$p"
+        else
+            miss=$((miss + 1))
+        fi
+        n=$((n + 1))
+    done
+    printf ']'
+}
+
+index_by_iccid() {
+    n=1
+    while [ $n -le 8 ]; do
+        p=$(parse_profile "$(at "AT+QESIM=\"profile_detail\",$n")")
+        [ "$(echo "$p" | cut -d'|' -f1)" = "$1" ] && { echo "$n"; return; }
+        n=$((n + 1))
+    done
+}
+
+# APDU carries the ICCID nibble-swapped: 8933... -> 9833...
+swap_iccid() {
+    i="$1"
+    [ $((${#i} % 2)) -eq 1 ] && i="${i}F"
+    o=""
+    while [ -n "$i" ]; do
+        o="${o}$(printf '%s' "$i" | cut -c2)$(printf '%s' "$i" | cut -c1)"
+        i=$(printf '%s' "$i" | cut -c3-)
+    done
+    printf '%s' "$o"
+}
+
+# ES10c: 31=Enable, 32=Disable. Delete goes through lpac because a hand-rolled
+# BF33 was rejected. profileIdentifier is an ASN.1 CHOICE, so the explicit A0
+# wrapper is mandatory -- without it the eUICC answers 6F00.
+es10c() {
+    sw=$(swap_iccid "$2")
+    case "$1" in
+        31|32) apdu="81E2910014BF${1}11A00C5A0A${sw}8101FF" ;;
+        33)    apdu="81E2910011BF${1}0EA00C5A0A${sw}" ;;
+        *)     return 1 ;;
+    esac
+    ch=$(at "AT+CCHO=\"$ISDR_AID\"" | sed -n 's/.*+CCHO:[[:space:]]*\([0-9][0-9]*\).*/\1/p' | head -1)
+    [ -z "$ch" ] && return 1
+    resp=$(at "AT+CGLA=$ch,${#apdu},\"$apdu\"")
+    at "AT+CCHC=$ch" >/dev/null
+    [ -n "$ESIM_DEBUG" ] && echo "iccid=$2 apdu=$apdu ch=$ch resp=[$resp]" >> /tmp/esim.log
+    echo "$resp" | grep -q '8001009000'
+}
+
+# the modem answers a bare OK/ERROR, so map it onto a response the UI understands
+run_profile_cmd() {
+    idx=$(index_by_iccid "$2")
+    [ -z "$idx" ] && { printf '{"code":404,"msg":"iccid not found"}'; return; }
+    if at "AT+QESIM=\"$1\",$idx" | grep -q '^OK'; then
+        printf '{"code":200,"data":{}}'
+    else
+        printf '{"code":500,"msg":"modem rejected %s"}' "$1"
+    fi
+}
+
+if [ "$1" = "selftest" ]; then
+    f='+QESIM: "profile_detail",89000000000000000001,1,"ExampleProfile","ExampleOp","ExampleOp",2'
+    p=$(parse_profile "$f")
+    [ "$p" = "89000000000000000001|1|ExampleProfile|ExampleOp|ExampleOp|2" ] || { echo "FAIL parse: $p"; exit 1; }
+    profile_json "$p" | grep -q '"enable":true' || { echo "FAIL enable"; exit 1; }
+    [ -z "$(parse_profile 'ERROR')" ] || { echo "FAIL: ERROR must not parse"; exit 1; }
+    [ "$(swap_iccid 89000000000000000001)" = "98000000000000000010" ] || { echo "FAIL swap"; exit 1; }
+    [ "$(swap_iccid 8900000000000000000)" = "980000000000000000F0" ] || { echo "FAIL swap odd"; exit 1; }
+    r='+CGLA: 408,"BF2281C6810302010082030202008303040600840F81010082040005738C8304000016E48504067F36C09000"'
+    [ "$(parse_nvm "$r")" = "0005738C" ] || { echo "FAIL nvm: $(parse_nvm "$r")"; exit 1; }
+    [ "$((0x$(parse_nvm "$r")))" = "357260" ] || { echo "FAIL nvm dec"; exit 1; }
+    [ "$(json_field '{"method":"enable","iccid":"8935"}' iccid)" = "8935" ] || { echo "FAIL json_field"; exit 1; }
+    echo "selftest OK"
+    exit 0
+fi
+
+INSTALL_LOG=/tmp/esim.install.log
+INSTALL_AC=/tmp/esim.install.ac
+CACHE=/tmp/esim.status.cache
+LOCK=/tmp/esim.lock
+
+# The UI fires status/info2/GetEIDInfo almost at once but there is a single AT
+# port: without serialisation the replies interleave and the modem returns ERROR.
+lock_acquire() {
+    n=0
+    while ! mkdir "$LOCK" 2>/dev/null; do
+        n=$((n + 1))
+        [ $n -gt 30 ] && return 1
+        sleep 1
+    done
+    trap 'rmdir "$LOCK" 2>/dev/null' EXIT INT TERM
+}
+
+# MI_02 is held by modem_AT from the GL.iNet cellular stack and a concurrent lpac
+# session there falls apart. MI_03 (the PPP port) also accepts AT and is idle in
+# QMI mode.
+find_at_port() {
+    for d in /sys/bus/usb/devices/*:1.3/ttyUSB*; do
+        [ -e "$d" ] && { echo "/dev/$(basename "$d")"; return; }
+    done
+    for d in /sys/bus/usb/devices/*:1.2/ttyUSB*; do
+        [ -e "$d" ] && { echo "/dev/$(basename "$d")"; return; }
+    done
+    echo /dev/ttyUSB3
+}
+
+# The log alone is not enough: a killed lpac leaves it without a final record and
+# status would stay stuck on 503 forever, so check for a live process too.
+installing() {
+    [ -f "$INSTALL_LOG" ] || return 1
+    grep -qE '"(lpa|error)"' "$INSTALL_LOG" 2>/dev/null && return 1
+    ps | grep -q '[l]pac profile download'
+}
+
+BODY=$(head -c "${CONTENT_LENGTH:-0}")
+METHOD=$(json_field "$BODY" method)
+BUS=$(find_bus)
+
+printf 'Content-Type: application/json\r\n\r\n'
+[ -z "$BUS" ] && { printf '{"code":500,"msg":"modem not found"}'; exit 0; }
+
+case "$METHOD" in
+status)
+    now=$(date +%s)
+    if [ -f "$CACHE" ]; then
+        ts=$(head -1 "$CACHE" 2>/dev/null)
+        case "$ts" in
+            ''|*[!0-9]*) ;;
+            *) [ $((now - ts)) -lt 10 ] && { tail -n +2 "$CACHE"; exit 0; } ;;
+        esac
+    fi
+    installing && { printf '{"code":503,"msg":"install in progress"}'; exit 0; }
+    lock_acquire || { printf '{"code":503,"msg":"modem busy"}'; exit 0; }
+    # right after a REFRESH the modem returns empty replies, so try twice
+    tries=0
+    while :; do
+        eid=$(at 'AT+QESIM="eid"' | sed -n 's/.*"eid",\([0-9A-Fa-f]*\).*/\1/p' | head -1)
+        iccid=$(at 'AT+QCCID' | sed -n 's/.*+QCCID:[[:space:]]*\([0-9A-Fa-f]*\).*/\1/p' | head -1)
+        imsi=$(at 'AT+CIMI' | sed -n 's/^\([0-9]\{14,15\}\).*/\1/p' | head -1)
+        profiles=$(collect_profiles)
+        tries=$((tries + 1))
+        [ "$profiles" != "[]" ] && [ -n "$iccid" ] && break
+        [ $tries -ge 2 ] && break
+        sleep 5
+    done
+    out=$(printf '{"code":200,"data":{"eid":"%s","env":{"iccid":"%s","imsi":"%s"},"profile_list":%s}}' \
+        "$eid" "$iccid" "$imsi" "$profiles")
+    printf '%s' "$out"
+    { echo "$now"; printf '%s' "$out"; } > "$CACHE"
+    ;;
+info2)
+    lock_acquire || { printf '{"code":503,"msg":"modem busy"}'; exit 0; }
+    ch=$(at "AT+CCHO=\"$ISDR_AID\"" | sed -n 's/.*+CCHO:[[:space:]]*\([0-9]*\).*/\1/p' | head -1)
+    if [ -n "$ch" ]; then
+        nvm=$(parse_nvm "$(at "AT+CGLA=$ch,16,\"81E2910003BF2200\"")")
+        at "AT+CCHC=$ch" >/dev/null
+    fi
+    if [ -n "$nvm" ]; then
+        printf '{"code":200,"data":{"extCardResource":"{\\"non_volatile_mem\\":%s}"}}' "$((0x$nvm))"
+    else
+        printf '{"code":500,"msg":"euicc memory unavailable"}'
+    fi
+    ;;
+enable|disable|delete)
+    case "$METHOD" in enable) t=31 ;; disable) t=32 ;; esac
+    ic=$(json_field "$BODY" iccid)
+    if [ -z "$ic" ]; then
+        printf '{"code":400,"msg":"iccid required"}'
+    elif ! lock_acquire; then
+        printf '{"code":503,"msg":"modem busy"}'
+    elif { [ "$METHOD" = delete ] && lpac profile delete "$ic" | grep -q '"code":0'; }          || { [ "$METHOD" != delete ] && es10c "$t" "$ic"; }; then
+        rm -f "$CACHE"
+        # enable triggers a REFRESH; while it runs the modem answers with blanks
+        sleep 8
+        printf '{"code":200,"data":{}}'
+    else
+        rm -f "$CACHE"
+        printf '{"code":500,"msg":"eUICC rejected %s"}' "$METHOD"
+    fi
+    ;;
+nick)
+    ic=$(json_field "$BODY" iccid)
+    nm=$(json_field "$BODY" name)
+    if [ -z "$ic" ] || [ -z "$nm" ]; then
+        printf '{"code":400,"msg":"iccid and name required"}'
+    elif ! lock_acquire; then
+        printf '{"code":503,"msg":"modem busy"}'
+    elif lpac profile nickname "$ic" "$nm" | grep -q '"code":0'; then
+        rm -f "$CACHE"
+        printf '{"code":200,"data":{}}'
+    else
+        printf '{"code":500,"msg":"rename failed"}'
+    fi
+    ;;
+install)
+    ac=$(json_field "$BODY" ac_code)
+    cf=$(json_field "$BODY" cf_code)
+    if [ -z "$ac" ]; then
+        printf '{"code":400,"msg":"ac_code required"}'
+    elif installing; then
+        printf '{"code":409,"msg":"install already running"}'
+    else
+        rm -f "$CACHE"
+        printf '%s' "$ac" > "$INSTALL_AC"
+        : > "$INSTALL_LOG"
+        # lpac holds the AT port for minutes, so run it detached; the UI polls progress
+        if [ -n "$cf" ]; then
+            timeout 600 env LPAC_APDU=at AT_DEVICE="$(find_at_port)" /usr/lib/lpac \
+                profile download -a "$ac" -c "$cf" >> "$INSTALL_LOG" 2>&1 &
+        else
+            timeout 600 env LPAC_APDU=at AT_DEVICE="$(find_at_port)" /usr/lib/lpac \
+                profile download -a "$ac" >> "$INSTALL_LOG" 2>&1 &
+        fi
+        printf '{"code":200,"data":{}}'
+    fi
+    ;;
+progress)
+    ac=$(cat "$INSTALL_AC" 2>/dev/null)
+    if [ ! -f "$INSTALL_LOG" ]; then
+        printf '{"code":200,"data":{"ac_code":"%s","hint":"idle","ratio":0}}' "$ac"
+    elif grep -q '"code":0,"message":"success"' "$INSTALL_LOG" 2>/dev/null; then
+        rm -f "$CACHE"
+        printf '{"code":200,"data":{"ac_code":"%s","hint":"done","ratio":100}}' "$ac"
+    elif grep -q '"type":"lpa"' "$INSTALL_LOG" 2>/dev/null; then
+        m=$(sed -n 's/.*"message":"\([^"]*\)".*/\1/p' "$INSTALL_LOG" | tail -1)
+        printf '{"code":500,"msg":"%s"}' "$m"
+    else
+        st=$(sed -n 's/.*"message":"\([^"]*\)".*/\1/p' "$INSTALL_LOG" | tail -1)
+        case "$st" in
+            *challenge*)        r=20 ;;
+            *initiate_auth*)    r=40 ;;
+            *authenticate*)     r=60 ;;
+            *bound_profile*)    r=80 ;;
+            *)                  r=10 ;;
+        esac
+        printf '{"code":200,"data":{"ac_code":"%s","hint":"%s","ratio":%s}}' "$ac" "$st" "$r"
+    fi
+    ;;
+*)
+    printf '{"code":501,"msg":"not implemented: %s"}' "$METHOD"
+    ;;
+esac
